@@ -2,10 +2,15 @@ import express, { type Response } from 'express';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { db, backupDatabase, getAppSetting, setAppSetting } from './db.ts';
+import { db, dataDir, uploadsDir, backupDatabase, getAppSetting, setAppSetting } from './db.ts';
 import { 
   syncOrderToCloud, 
+  syncOrderDeleteToCloud,
+  enqueueOrderDeletion,
   syncCustomerToCloud, 
+  syncCustomerDeleteToCloud,
+  enqueueCustomerUpsert,
+  enqueueCustomerDeletion,
   syncPaymentToCloud, 
   syncDeliveryBoyToCloud,
   syncDeliveryBoyDeleteToCloud,
@@ -15,9 +20,13 @@ import {
   syncCategoryDeleteToCloud,
   syncAppSettingsToCloud,
   syncShopToCloud,
+  enqueueSettlementSync,
+  enqueueWhatsAppLogSync,
+  enqueueAuditLogSync,
   rehydrateFromFirestore, 
   pushAllToFirestore, 
-  getSyncStatus 
+  getSyncStatus,
+  retryPendingCloudSync
 } from './firestoreService.ts';
 import { generateInvoicePdfBuffer } from './pdfInvoice.ts';
 import { 
@@ -43,6 +52,7 @@ function logAudit(userId: string | null, action: string, entityType: string, ent
       INSERT INTO audit_logs (id, user_id, action, entity_type, entity_id, details, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(id, userId, action, entityType, entityId, detailsStr, now);
+    enqueueAuditLogSync(id);
   } catch (err) {
     console.error('Audit log error:', err);
   }
@@ -68,98 +78,143 @@ apiRouter.get('/setup/status', (req, res) => {
 });
 
 apiRouter.post('/setup/initialize', (req, res) => {
-  const adminCount = db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'").get() as { count: number };
-  if (adminCount.count > 0) {
-    res.status(400).json({ error: 'System has already been initialized. Please log in.' });
-    return;
-  }
-
-  const { adminName, emailOrPhone, password, includeDefaultConfig } = req.body;
-  if (!adminName || !emailOrPhone || !password) {
-    res.status(400).json({ error: 'Admin Name, Email/Phone, and Password are required.' });
-    return;
+  const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+  const { adminName, emailOrPhone, password, includeDefaultConfig } = body;
+  if (
+    typeof adminName !== 'string' || !adminName.trim() ||
+    typeof emailOrPhone !== 'string' || !emailOrPhone.trim() ||
+    typeof password !== 'string' || !password
+  ) {
+    return res.status(400).json({ error: 'Admin Name, Email/Phone, and Password are required.' });
   }
 
   if (password.length < 6) {
-    res.status(400).json({ error: 'Password must be at least 6 characters long.' });
-    return;
+    return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
   }
 
+  const cleanAdminName = adminName.trim();
+  const cleanEmailOrPhone = emailOrPhone.trim();
   const adminId = crypto.randomUUID();
   const { hash, salt } = hashPassword(password);
   const now = new Date().toISOString();
+  let transactionOpen = false;
 
-  // Create Super Admin
-  db.prepare(`
-    INSERT INTO users (id, name, email_or_phone, password_hash, salt, role, status, is_online, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, 'admin', 'active', 1, ?, ?)
-  `).run(adminId, adminName.trim(), emailOrPhone.trim(), hash, salt, now, now);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    transactionOpen = true;
 
-  logAudit(adminId, 'INITIALIZE_SUPER_ADMIN', 'user', adminId, { name: adminName, emailOrPhone });
-
-  // If includeDefaultConfig is true, provision Pune initial areas, Friends Laundry shop config, and standard clothing rate list
-  if (includeDefaultConfig) {
-    // 1. Service areas
-    const areas = [
-      { id: crypto.randomUUID(), name: 'Warje', pincode: '411058', city: 'Pune' },
-      { id: crypto.randomUUID(), name: 'Kothrud', pincode: '411038', city: 'Pune' },
-      { id: crypto.randomUUID(), name: 'Karve Nagar', pincode: '411052', city: 'Pune' }
-    ];
-
-    for (const a of areas) {
-      db.prepare(`
-        INSERT OR IGNORE INTO service_areas (id, name, pincode, city, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(a.id, a.name, a.pincode, a.city, now);
+    const adminCount = db.prepare("SELECT COUNT(*) as count FROM users WHERE role = 'admin'").get() as { count: number };
+    if (adminCount.count > 0) {
+      db.exec('ROLLBACK');
+      transactionOpen = false;
+      return res.status(400).json({ error: 'System has already been initialized. Please log in.' });
     }
 
-    // 2. Initial Shop config: Friends Laundry & Dry Cleaners (Warje)
-    const warjeArea = areas[0];
-    const shopId = crypto.randomUUID();
+    const existingUser = db.prepare(
+      'SELECT role FROM users WHERE LOWER(email_or_phone) = LOWER(?) LIMIT 1'
+    ).get(cleanEmailOrPhone) as { role: string } | undefined;
+    if (existingUser) {
+      db.exec('ROLLBACK');
+      transactionOpen = false;
+      return res.status(409).json({ error: 'An account with this email or phone already exists. Please log in.' });
+    }
+
     db.prepare(`
-      INSERT OR IGNORE INTO shops (id, name, code, service_area_id, address, phone, upi_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      shopId,
-      'Friends Laundry & Dry Cleaners',
-      'FLD-WARJE',
-      warjeArea.id,
-      'Shop No. 7, Prestige Point Building, Atul Nagar Phase 1, Near RMD College, Warje, Pune, Maharashtra 411058',
-      '9822012345',
-      'friendslaundry@upi',
-      now,
-      now
-    );
+      INSERT INTO users (id, name, email_or_phone, password_hash, salt, role, status, is_online, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'admin', 'active', 1, ?, ?)
+    `).run(adminId, cleanAdminName, cleanEmailOrPhone, hash, salt, now, now);
 
-    // 3. Initial clothing categories with standard Pune laundry market rates
-    const categories = [
-      { name: 'T-shirt', name_mr: 'T-shirt', rate: 20, sort: 1 },
-      { name: 'Shirt', name_mr: 'Shirt', rate: 25, sort: 2 },
-      { name: 'Pant', name_mr: 'Pant', rate: 30, sort: 3 },
-      { name: 'Jeans', name_mr: 'Jeans', rate: 35, sort: 4 },
-      { name: 'Dress', name_mr: 'Dress', rate: 80, sort: 5 },
-      { name: 'Kurta', name_mr: 'Kurta', rate: 40, sort: 6 },
-      { name: 'Saree', name_mr: 'Saree', rate: 90, sort: 7 },
-      { name: 'Bed Sheet', name_mr: 'Bed Sheet', rate: 70, sort: 8 },
-      { name: 'Other', name_mr: 'Other Clothes', rate: 50, sort: 9 }
-    ];
+    logAudit(adminId, 'INITIALIZE_SUPER_ADMIN', 'user', adminId, {
+      name: cleanAdminName,
+      emailOrPhone: cleanEmailOrPhone
+    });
 
-    for (const cat of categories) {
+    if (includeDefaultConfig) {
+      const areas = [
+        { id: crypto.randomUUID(), name: 'Warje', pincode: '411058', city: 'Pune' },
+        { id: crypto.randomUUID(), name: 'Kothrud', pincode: '411038', city: 'Pune' },
+        { id: crypto.randomUUID(), name: 'Karve Nagar', pincode: '411052', city: 'Pune' }
+      ];
+
+      for (const area of areas) {
+        db.prepare(`
+          INSERT OR IGNORE INTO service_areas (id, name, pincode, city, created_at)
+          VALUES (?, ?, ?, ?, ?)
+        `).run(area.id, area.name, area.pincode, area.city, now);
+      }
+
+      const warjeArea = areas[0];
       db.prepare(`
-        INSERT OR IGNORE INTO clothing_categories (id, name, name_mr, default_rate, unit, is_active, sort_order, created_at)
-        VALUES (?, ?, ?, ?, 'piece', 1, ?, ?)
-      `).run(crypto.randomUUID(), cat.name, cat.name_mr, cat.rate, cat.sort, now);
+        INSERT OR IGNORE INTO shops (id, name, code, service_area_id, address, phone, upi_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        crypto.randomUUID(),
+        'Friends Laundry & Dry Cleaners',
+        'FLD-WARJE',
+        warjeArea.id,
+        'Shop No. 7, Prestige Point Building, Atul Nagar Phase 1, Near RMD College, Warje, Pune, Maharashtra 411058',
+        '9822012345',
+        'friendslaundry@upi',
+        now,
+        now
+      );
+
+      const categories = [
+        { name: 'T-shirt', name_mr: 'T-shirt', rate: 20, sort: 1 },
+        { name: 'Shirt', name_mr: 'Shirt', rate: 25, sort: 2 },
+        { name: 'Pant', name_mr: 'Pant', rate: 30, sort: 3 },
+        { name: 'Jeans', name_mr: 'Jeans', rate: 35, sort: 4 },
+        { name: 'Dress', name_mr: 'Dress', rate: 80, sort: 5 },
+        { name: 'Kurta', name_mr: 'Kurta', rate: 40, sort: 6 },
+        { name: 'Saree', name_mr: 'Saree', rate: 90, sort: 7 },
+        { name: 'Bed Sheet', name_mr: 'Bed Sheet', rate: 70, sort: 8 },
+        { name: 'Other', name_mr: 'Other Clothes', rate: 50, sort: 9 }
+      ];
+
+      for (const category of categories) {
+        db.prepare(`
+          INSERT OR IGNORE INTO clothing_categories (id, name, name_mr, default_rate, unit, is_active, sort_order, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'piece', 1, ?, ?, ?)
+        `).run(crypto.randomUUID(), category.name, category.name_mr, category.rate, category.sort, now, now);
+      }
     }
+
+    const token = createSession(adminId);
+    const user = db.prepare(`
+      SELECT id, name, email_or_phone, role, shop_id, service_area_id, status,
+        is_online, is_busy, last_heartbeat, created_at
+      FROM users WHERE id = ?
+    `).get(adminId);
+
+    db.exec('COMMIT');
+    transactionOpen = false;
+    backupDatabase();
+
+    return res.json({
+      message: 'Super Admin successfully initialized',
+      token,
+      user
+    });
+  } catch (err) {
+    if (transactionOpen) {
+      try {
+        db.exec('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('[POST /setup/initialize] Rollback failed:', rollbackError);
+      }
+    }
+
+    const errorCode = typeof err === 'object' && err !== null && 'code' in err
+      ? String(err.code)
+      : '';
+    const isConstraintError = errorCode.includes('SQLITE_CONSTRAINT');
+    console.error('[POST /setup/initialize] Registration failed:', err);
+    return res.status(isConstraintError ? 409 : 500).json({
+      error: isConstraintError
+        ? 'An account with this email or phone already exists. Please log in.'
+        : 'Registration could not be completed. Please retry; if the issue persists, contact support.'
+    });
   }
-
-  const token = createSession(adminId);
-  const user = db.prepare(`SELECT id, name, email_or_phone, role, status FROM users WHERE id = ?`).get(adminId);
-
-  res.json({
-    message: 'Super Admin successfully initialized',
-    token,
-    user
-  });
 });
 
 apiRouter.post('/auth/login', (req, res) => {
@@ -211,8 +266,10 @@ apiRouter.post('/auth/login', (req, res) => {
       service_area_id: user.service_area_id,
       shop_name: user.shop_name,
       area_name: user.area_name,
+      status: user.status,
       is_online: 1,
-      is_busy: user.is_busy
+      is_busy: user.is_busy,
+      last_heartbeat: user.last_heartbeat
     }
   });
 });
@@ -335,7 +392,7 @@ apiRouter.post('/shops', authenticate, requireRole(['admin']), (req: Authenticat
     }
 
     backupDatabase();
-    syncShopToCloud(shopId).catch(() => {});
+    syncShopToCloud(shopId).catch(err => console.warn('[Cloud Sync] Shop create queued for retry:', err));
     logAudit(req.user!.id, 'CREATE_SHOP', 'shop', shopId, { name, code: shopCode });
     res.json({ success: true, shopId, code: shopCode, staffUser });
   } catch (err: any) {
@@ -369,7 +426,7 @@ apiRouter.put('/shops/:id', authenticate, requireRole(['admin', 'shop']), (req: 
   }
 
   backupDatabase();
-  syncShopToCloud(shopId).catch(() => {});
+  syncShopToCloud(shopId).catch(err => console.warn('[Cloud Sync] Shop update queued for retry:', err));
   logAudit(req.user!.id, 'UPDATE_SHOP', 'shop', shopId, { name, phone, updatedQr: hasQrField });
   res.json({ success: true });
 });
@@ -403,7 +460,7 @@ apiRouter.post('/shops/:id/payment-qr', authenticate, requireRole(['admin', 'sho
   `).run(qrVal, nextUpi, now, shopId);
 
   backupDatabase();
-  syncShopToCloud(shopId).catch(() => {});
+  syncShopToCloud(shopId).catch(err => console.warn('[Cloud Sync] Shop QR update queued for retry:', err));
   logAudit(req.user!.id, 'UPDATE_SHOP_PAYMENT_QR', 'shop', shopId, {
     shopName: shop.name,
     hasQr: Boolean(qrVal),
@@ -618,10 +675,12 @@ function dispatchOrderNotificationToBoy(
     );
 
     if (cleanBoyPhone) {
+      const whatsappLogId = crypto.randomUUID();
       db.prepare(`
         INSERT INTO whatsapp_logs (id, order_id, invoice_id, customer_id, phone, message_text, status, created_at)
         VALUES (?, ?, NULL, ?, ?, ?, 'prepared', ?)
-      `).run(crypto.randomUUID(), order.id, order.customer_id, cleanBoyPhone, messageText, now);
+      `).run(whatsappLogId, order.id, order.customer_id, cleanBoyPhone, messageText, now);
+      enqueueWhatsAppLogSync(whatsappLogId);
     }
 
     return {
@@ -989,9 +1048,9 @@ apiRouter.post('/clothing-categories', authenticate, requireRole(['admin']), (re
   const now = new Date().toISOString();
 
   db.prepare(`
-    INSERT INTO clothing_categories (id, name, name_mr, default_rate, unit, is_active, sort_order, created_at)
-    VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-  `).run(id, name.trim(), name_mr ? name_mr.trim() : null, parseFloat(default_rate), unit || 'piece', sort_order || 0, now);
+    INSERT INTO clothing_categories (id, name, name_mr, default_rate, unit, is_active, sort_order, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+  `).run(id, name.trim(), name_mr ? name_mr.trim() : null, parseFloat(default_rate), unit || 'piece', sort_order || 0, now, now);
 
   backupDatabase();
   logAudit(req.user!.id, 'CREATE_CATEGORY', 'clothing_category', id, { name, rate: default_rate });
@@ -1005,9 +1064,9 @@ apiRouter.put('/clothing-categories/:id', authenticate, requireRole(['admin']), 
 
   db.prepare(`
     UPDATE clothing_categories 
-    SET name = ?, name_mr = ?, default_rate = ?, unit = ?, is_active = ?, sort_order = ?
+    SET name = ?, name_mr = ?, default_rate = ?, unit = ?, is_active = ?, sort_order = ?, updated_at = ?
     WHERE id = ?
-  `).run(name, name_mr || null, parseFloat(default_rate), unit || 'piece', is_active !== undefined ? (is_active ? 1 : 0) : 1, sort_order || 0, id);
+  `).run(name, name_mr || null, parseFloat(default_rate), unit || 'piece', is_active !== undefined ? (is_active ? 1 : 0) : 1, sort_order || 0, new Date().toISOString(), id);
 
   backupDatabase();
   logAudit(req.user!.id, 'UPDATE_CATEGORY', 'clothing_category', id, { name, rate: default_rate, is_active });
@@ -1115,23 +1174,31 @@ apiRouter.post('/customers', authenticate, (req: AuthenticatedRequest, res) => {
     const existingCust = db.prepare('SELECT id, name, pickup_address, area FROM customers WHERE mobile = ? LIMIT 1').get(cleanMobile) as any;
     if (existingCust) {
       // Update existing customer record with latest address details
-      db.prepare(`
-        UPDATE customers 
-        SET name = ?, pickup_address = ?, delivery_address = ?, area = ?, 
-            building_name = COALESCE(?, building_name), flat_number = COALESCE(?, flat_number), 
-            notes = COALESCE(?, notes), updated_at = ?
-        WHERE id = ?
-      `).run(
-        cleanName,
-        cleanPickup,
-        cleanDelivery,
-        cleanArea,
-        building_name ? String(building_name).trim() : null,
-        flat_number ? String(flat_number).trim() : null,
-        notes ? String(notes).trim() : null,
-        now,
-        existingCust.id
-      );
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.prepare(`
+          UPDATE customers
+          SET name = ?, pickup_address = ?, delivery_address = ?, area = ?,
+              building_name = COALESCE(?, building_name), flat_number = COALESCE(?, flat_number),
+              notes = COALESCE(?, notes), updated_at = ?
+          WHERE id = ?
+        `).run(
+          cleanName,
+          cleanPickup,
+          cleanDelivery,
+          cleanArea,
+          building_name ? String(building_name).trim() : null,
+          flat_number ? String(flat_number).trim() : null,
+          notes ? String(notes).trim() : null,
+          now,
+          existingCust.id
+        );
+        enqueueCustomerUpsert(existingCust.id);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
 
       syncCustomerToCloud(existingCust.id).catch(err => console.warn('[Cloud Sync] Customer update notice:', err));
       return res.json({ success: true, id: existingCust.id, isExisting: true });
@@ -1146,24 +1213,32 @@ apiRouter.post('/customers', authenticate, (req: AuthenticatedRequest, res) => {
 
     const id = crypto.randomUUID();
 
-    db.prepare(`
-      INSERT INTO customers (id, shop_id, name, mobile, email, pickup_address, delivery_address, area, building_name, flat_number, notes, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      id,
-      targetShopId,
-      cleanName,
-      cleanMobile,
-      email || null,
-      cleanPickup,
-      cleanDelivery,
-      cleanArea,
-      building_name || null,
-      flat_number || null,
-      notes || null,
-      now,
-      now
-    );
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(`
+        INSERT INTO customers (id, shop_id, name, mobile, email, pickup_address, delivery_address, area, building_name, flat_number, notes, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        targetShopId,
+        cleanName,
+        cleanMobile,
+        email || null,
+        cleanPickup,
+        cleanDelivery,
+        cleanArea,
+        building_name || null,
+        flat_number || null,
+        notes || null,
+        now,
+        now
+      );
+      enqueueCustomerUpsert(id);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
 
     logAudit(req.user!.id, 'CREATE_CUSTOMER', 'customer', id, { name: cleanName, mobile: cleanMobile });
     syncCustomerToCloud(id).catch(err => console.warn('[Cloud Sync] Customer create notice:', err));
@@ -1177,15 +1252,52 @@ apiRouter.post('/customers', authenticate, (req: AuthenticatedRequest, res) => {
 apiRouter.put('/customers/:id', authenticate, (req: AuthenticatedRequest, res) => {
   const id = req.params.id;
   const { name, mobile, email, pickup_address, delivery_address, area, building_name, flat_number, notes } = req.body;
+  if (!name || !mobile || !pickup_address || !area) {
+    return res.status(400).json({ error: 'Customer Name, Mobile, Pickup Address, and Area are required.' });
+  }
+
+  const cleanName = String(name).trim();
+  const cleanMobile = String(mobile).trim();
+  const cleanPickup = String(pickup_address).trim();
+  const cleanDelivery = String(delivery_address || pickup_address).trim();
+  const cleanArea = String(area).trim();
+  if (!cleanName || !cleanMobile || !cleanPickup || !cleanArea) {
+    return res.status(400).json({ error: 'Customer Name, Mobile, Pickup Address, and Area are required.' });
+  }
+
   const now = new Date().toISOString();
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const updated = db.prepare(`
+      UPDATE customers
+      SET name = ?, mobile = ?, email = ?, pickup_address = ?, delivery_address = ?, area = ?, building_name = ?, flat_number = ?, notes = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      cleanName,
+      cleanMobile,
+      email ? String(email).trim() : null,
+      cleanPickup,
+      cleanDelivery,
+      cleanArea,
+      building_name ? String(building_name).trim() : null,
+      flat_number ? String(flat_number).trim() : null,
+      notes ? String(notes).trim() : null,
+      now,
+      id
+    );
+    if (Number(updated.changes) === 0) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ error: 'Customer not found.' });
+    }
+    enqueueCustomerUpsert(id);
+    db.exec('COMMIT');
+  } catch (err: any) {
+    db.exec('ROLLBACK');
+    console.error('[PUT /customers/:id Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to update customer' });
+  }
 
-  db.prepare(`
-    UPDATE customers 
-    SET name = ?, mobile = ?, email = ?, pickup_address = ?, delivery_address = ?, area = ?, building_name = ?, flat_number = ?, notes = ?, updated_at = ?
-    WHERE id = ?
-  `).run(name, mobile, email || null, pickup_address, delivery_address || pickup_address, area, building_name || null, flat_number || null, notes || null, now, id);
-
-  logAudit(req.user!.id, 'UPDATE_CUSTOMER', 'customer', id, { name, mobile });
+  logAudit(req.user!.id, 'UPDATE_CUSTOMER', 'customer', id, { name: cleanName, mobile: cleanMobile });
   backupDatabase();
   syncCustomerToCloud(id).catch(err => console.warn('[Cloud Sync] Customer update notice:', err));
   res.json({ success: true });
@@ -1428,7 +1540,7 @@ apiRouter.post('/customers/:id/collect-due', authenticate, (req: AuthenticatedRe
     `).run(newAmountPaid, newOutstanding, newPaymentStatus, order.id);
 
     remainingToApply -= paymentForOrder;
-    appliedPayments.push({ orderId: order.id, orderNumber: order.order_number, amount: paymentForOrder, newOutstanding });
+    appliedPayments.push({ transactionId: txId, orderId: order.id, orderNumber: order.order_number, amount: paymentForOrder, newOutstanding });
   }
 
   backupDatabase();
@@ -1436,6 +1548,7 @@ apiRouter.post('/customers/:id/collect-due', authenticate, (req: AuthenticatedRe
 
   // Sync all affected orders and customer to Cloud Firestore
   for (const p of appliedPayments) {
+    syncPaymentToCloud(p.transactionId).catch(err => console.warn('[Cloud Sync] Customer due payment notice:', err));
     syncOrderToCloud(p.orderId).catch(() => {});
   }
   syncCustomerToCloud(customerId).catch(() => {});
@@ -2144,7 +2257,7 @@ apiRouter.post('/orders/quick', authenticate, (req: AuthenticatedRequest, res) =
         fileBuffer = Buffer.from(p.image_data, 'base64');
       }
       const fileName = `${orderId}-${pType}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.${ext}`;
-      const filePath = path.resolve(process.cwd(), 'uploads', fileName);
+      const filePath = path.join(uploadsDir, fileName);
       fs.writeFileSync(filePath, fileBuffer);
       const fileUrl = `/uploads/${fileName}`;
       savedPhotoUrls.push(fileUrl);
@@ -2259,6 +2372,7 @@ apiRouter.post('/orders/quick', authenticate, (req: AuthenticatedRequest, res) =
 
   let invoiceId: string | null = null;
   let invoiceNumber: string | null = null;
+  let advanceTransactionId: string | null = null;
   if (parsedItems.length > 0 || finalTotal > 0) {
     invoiceNumber = generateUniqueInvoiceNumber();
     invoiceId = crypto.randomUUID();
@@ -2291,6 +2405,7 @@ apiRouter.post('/orders/quick', authenticate, (req: AuthenticatedRequest, res) =
     );
 
     if (numAdvance > 0) {
+      advanceTransactionId = crypto.randomUUID();
       db.prepare(`
         INSERT INTO payment_transactions (
           id, order_id, invoice_id, customer_id, shop_id, amount,
@@ -2298,7 +2413,7 @@ apiRouter.post('/orders/quick', authenticate, (req: AuthenticatedRequest, res) =
           recorded_by_user_id, recorded_by_name, notes, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
-        crypto.randomUUID(),
+        advanceTransactionId,
         orderId,
         invoiceId,
         finalCustomerId,
@@ -2336,6 +2451,7 @@ apiRouter.post('/orders/quick', authenticate, (req: AuthenticatedRequest, res) =
   // Sync order & customer to Cloud Firestore
   syncOrderToCloud(orderId).catch(err => console.warn('[Cloud Sync] Order create notice:', err));
   if (finalCustomerId) syncCustomerToCloud(finalCustomerId).catch(() => {});
+  if (advanceTransactionId) syncPaymentToCloud(advanceTransactionId).catch(err => console.warn('[Cloud Sync] Advance payment notice:', err));
 
   res.json({
     success: true,
@@ -2561,7 +2677,7 @@ apiRouter.post('/orders/:id/photos', authenticate, (req: AuthenticatedRequest, r
     }
 
     const fileName = `${orderId}-${type}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.${ext}`;
-    const filePath = path.resolve(process.cwd(), 'uploads', fileName);
+    const filePath = path.join(uploadsDir, fileName);
     fs.writeFileSync(filePath, fileBuffer);
 
     const fileUrl = `/uploads/${fileName}`;
@@ -2636,6 +2752,7 @@ apiRouter.delete('/orders/:id/photos/:photoId', authenticate, (req: Authenticate
   db.prepare('UPDATE orders SET pickup_photos = ? WHERE id = ?').run(JSON.stringify(allUrls), orderId);
 
   logAudit(req.user!.id, 'DELETE_PICKUP_PHOTO', 'order_photo', photoId, { orderId });
+  syncOrderToCloud(orderId).catch(err => console.warn('[Cloud Sync] Photo deletion notice:', err));
   res.json({ success: true, allPhotos: allUrls });
 });
 
@@ -2704,7 +2821,7 @@ apiRouter.post('/orders/:id/pickup-details', authenticate, (req: AuthenticatedRe
         fileBuffer = Buffer.from(p.image_data, 'base64');
       }
       const fileName = `${orderId}-${pType}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.${ext}`;
-      const filePath = path.resolve(process.cwd(), 'uploads', fileName);
+      const filePath = path.join(uploadsDir, fileName);
       fs.writeFileSync(filePath, fileBuffer);
       const fileUrl = `/uploads/${fileName}`;
       uploadedUrls.push(fileUrl);
@@ -3337,6 +3454,7 @@ apiRouter.post('/invoices/:id/whatsapp', authenticate, (req: AuthenticatedReques
     INSERT INTO whatsapp_logs (id, order_id, invoice_id, customer_id, phone, message_text, status, created_at)
     VALUES (?, ?, ?, ?, ?, ?, 'prepared', ?)
   `).run(logId, invoice.order_id, invoice.id, invoice.customer_id, phone, message, now);
+  enqueueWhatsAppLogSync(logId);
 
   logAudit(req.user!.id, 'SHARE_WHATSAPP_BILL', 'invoice', invoice.id, { 
     phone, 
@@ -3428,6 +3546,7 @@ apiRouter.post('/orders/:id/pickup-proof-whatsapp', authenticate, (req: Authenti
     INSERT INTO whatsapp_logs (id, order_id, invoice_id, customer_id, phone, message_text, status, created_at)
     VALUES (?, ?, NULL, ?, ?, ?, 'prepared', ?)
   `).run(logId, order.id, order.customer_id, phone, message, now);
+  enqueueWhatsAppLogSync(logId);
 
   logAudit(req.user!.id, 'SHARE_WHATSAPP_PICKUP_PROOF', 'order', order.id, { 
     phone, 
@@ -3562,6 +3681,7 @@ apiRouter.post('/payments/collect', authenticate, (req: AuthenticatedRequest, re
 
     const now = new Date().toISOString();
     let primaryTxId: string | null = null;
+    const paymentTransactionIds: string[] = [];
 
     // 1. Portion applied to current order
     const paymentForCurrentOrder = Math.min(payAmount, currentOrderDue);
@@ -3594,6 +3714,7 @@ apiRouter.post('/payments/collect', authenticate, (req: AuthenticatedRequest, re
         notes || null,
         now
       );
+      paymentTransactionIds.push(primaryTxId);
 
       // Recalculate totals for current order
       const totalPaidRow = db.prepare(`
@@ -3622,7 +3743,6 @@ apiRouter.post('/payments/collect', authenticate, (req: AuthenticatedRequest, re
         `).run(totalPaid, newOutstanding, paymentStatus, invoice.id);
       }
 
-      syncPaymentToCloud(primaryTxId).catch(() => {});
       syncOrderToCloud(order.id).catch(() => {});
     }
 
@@ -3666,6 +3786,7 @@ apiRouter.post('/payments/collect', authenticate, (req: AuthenticatedRequest, re
           notes || `Previous due cleared during visit for ${order.order_number}`,
           now
         );
+        paymentTransactionIds.push(subTxId);
 
         const newOldPaid = (Number(oldOrd.amount_paid) || 0) + alloc;
         const newOldOutstanding = Math.max(0, oldDue - alloc);
@@ -3683,7 +3804,6 @@ apiRouter.post('/payments/collect', authenticate, (req: AuthenticatedRequest, re
           WHERE order_id = ?
         `).run(newOldPaid, newOldOutstanding, newOldStatus, oldOrd.id);
 
-        syncPaymentToCloud(subTxId).catch(() => {});
         syncOrderToCloud(oldOrd.id).catch(() => {});
 
         remainingOverflow = Math.max(0, Math.round((remainingOverflow - alloc) * 100) / 100);
@@ -3693,7 +3813,6 @@ apiRouter.post('/payments/collect', authenticate, (req: AuthenticatedRequest, re
 
     syncCustomerToCloud(order.customer_id).catch(() => {});
     backupDatabase();
-
     logAudit(req.user!.id, 'COLLECT_PAYMENT', 'payment_transaction', primaryTxId || order.id, {
       orderId: order.id,
       amount: payAmount,
@@ -3702,6 +3821,10 @@ apiRouter.post('/payments/collect', authenticate, (req: AuthenticatedRequest, re
       overflowAllocations: extraAllocations,
       remainingDue: newOutstanding
     });
+
+    for (const transactionId of paymentTransactionIds) {
+      syncPaymentToCloud(transactionId).catch(err => console.warn('[Cloud Sync] Payment collection notice:', err));
+    }
 
     res.json({
       success: true,
@@ -3831,6 +3954,7 @@ apiRouter.post('/settlements/record', authenticate, requireRole(['admin', 'shop'
     notes || null,
     now
   );
+  enqueueSettlementSync(settlementId);
 
   // Mark transactions as settled up to settledAmount
   const unsettledTxs = db.prepare(`
@@ -3845,9 +3969,10 @@ apiRouter.post('/settlements/record', authenticate, requireRole(['admin', 'shop'
     if (accumulated + tx.amount <= settledAmount + 0.01) {
       db.prepare(`
         UPDATE payment_transactions 
-        SET is_settled_with_shop = 1, settlement_id = ? 
+        SET is_settled_with_shop = 1, settlement_id = ?, updated_at = ?
         WHERE id = ?
-      `).run(settlementId, tx.id);
+      `).run(settlementId, new Date().toISOString(), tx.id);
+      syncPaymentToCloud(tx.id).catch(err => console.warn('[Cloud Sync] Settlement payment notice:', err));
       accumulated += tx.amount;
     }
   }
@@ -4393,22 +4518,36 @@ apiRouter.put('/admin/orders/:id/items', authenticate, requireRole(['admin']), (
 
   backupDatabase();
   logAudit(req.user!.id, 'MASTER_EDIT_ORDER_ITEMS', 'order', orderId, { newSubtotal, finalTotal, itemsCount: items.length });
+  syncOrderToCloud(orderId).catch(err => console.warn('[Cloud Sync] Master order items notice:', err));
   res.json({ success: true, subtotal: newSubtotal, final_total: finalTotal, outstanding_amount: outstanding });
 });
 
 // 3. Master Delete Order
 apiRouter.delete('/admin/orders/:id', authenticate, requireRole(['admin']), (req: AuthenticatedRequest, res) => {
   const orderId = req.params.id;
-  db.prepare('DELETE FROM order_items WHERE order_id = ?').run(orderId);
-  db.prepare('DELETE FROM order_photos WHERE order_id = ?').run(orderId);
-  db.prepare('DELETE FROM order_status_history WHERE order_id = ?').run(orderId);
-  db.prepare('DELETE FROM assignment_history WHERE order_id = ?').run(orderId);
-  db.prepare('DELETE FROM payment_transactions WHERE order_id = ?').run(orderId);
-  db.prepare('DELETE FROM invoices WHERE order_id = ?').run(orderId);
-  db.prepare('DELETE FROM orders WHERE id = ?').run(orderId);
+  const existingOrder = db.prepare('SELECT id FROM orders WHERE id = ?').get(orderId);
+  if (!existingOrder) return res.status(404).json({ error: 'Order not found' });
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM order_items WHERE order_id = ?').run(orderId);
+    db.prepare('DELETE FROM order_photos WHERE order_id = ?').run(orderId);
+    db.prepare('DELETE FROM order_status_history WHERE order_id = ?').run(orderId);
+    db.prepare('DELETE FROM assignment_history WHERE order_id = ?').run(orderId);
+    db.prepare('DELETE FROM payment_transactions WHERE order_id = ?').run(orderId);
+    db.prepare('DELETE FROM invoices WHERE order_id = ?').run(orderId);
+    db.prepare('DELETE FROM orders WHERE id = ?').run(orderId);
+    enqueueOrderDeletion(orderId);
+    db.exec('COMMIT');
+  } catch (err: any) {
+    db.exec('ROLLBACK');
+    console.error('[DELETE /admin/orders/:id Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to delete order' });
+  }
 
   backupDatabase();
   logAudit(req.user!.id, 'MASTER_DELETE_ORDER', 'order', orderId);
+  syncOrderDeleteToCloud(orderId).catch(err => console.warn('[Cloud Sync] Order delete notice:', err));
   res.json({ success: true, message: 'Order and associated records removed' });
 });
 
@@ -4450,7 +4589,8 @@ apiRouter.put('/admin/invoices/:id', authenticate, requireRole(['admin']), (req:
       final_total = COALESCE(?, final_total),
       amount_paid = COALESCE(?, amount_paid),
       outstanding_amount = COALESCE(?, outstanding_amount),
-      payment_status = COALESCE(?, payment_status)
+      payment_status = COALESCE(?, payment_status),
+      updated_at = ?
     WHERE id = ?
   `).run(
     subtotal !== undefined ? parseFloat(subtotal) : null,
@@ -4460,11 +4600,13 @@ apiRouter.put('/admin/invoices/:id', authenticate, requireRole(['admin']), (req:
     amount_paid !== undefined ? parseFloat(amount_paid) : null,
     outstanding_balance !== undefined ? parseFloat(outstanding_balance) : null,
     payment_status || null,
+    new Date().toISOString(),
     inv.order_id
   );
 
   backupDatabase();
   logAudit(req.user!.id, 'MASTER_EDIT_INVOICE', 'invoice', invId, req.body);
+  syncOrderToCloud(inv.order_id).catch(err => console.warn('[Cloud Sync] Master invoice notice:', err));
   res.json({ success: true, message: 'Invoice updated' });
 });
 
@@ -4472,24 +4614,67 @@ apiRouter.put('/admin/invoices/:id', authenticate, requireRole(['admin']), (req:
 apiRouter.put('/admin/payments/:id', authenticate, requireRole(['admin']), (req: AuthenticatedRequest, res) => {
   const pId = req.params.id;
   const { amount, payment_method, transaction_reference, notes } = req.body;
+  const payment = db.prepare('SELECT * FROM payment_transactions WHERE id = ?').get(pId) as any;
+  if (!payment) return res.status(404).json({ error: 'Payment not found' });
 
-  db.prepare(`
-    UPDATE payment_transactions SET
-      amount = COALESCE(?, amount),
-      payment_method = COALESCE(?, payment_method),
-      transaction_reference = ?,
-      notes = ?
-    WHERE id = ?
-  `).run(
-    amount !== undefined ? parseFloat(amount) : null,
-    payment_method || null,
-    transaction_reference !== undefined ? transaction_reference : null,
-    notes !== undefined ? notes : null,
-    pId
-  );
+  const nextAmount = amount !== undefined ? Number(amount) : Number(payment.amount);
+  if (!Number.isFinite(nextAmount) || nextAmount <= 0) {
+    return res.status(400).json({ error: 'Payment amount must be greater than zero.' });
+  }
+  const validMethods = ['cash', 'upi', 'card', 'bank_transfer'];
+  const nextMethod = payment_method || payment.payment_method;
+  if (!validMethods.includes(nextMethod)) {
+    return res.status(400).json({ error: 'Invalid payment method.' });
+  }
+
+  const now = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`
+      UPDATE payment_transactions SET
+        amount = ?, payment_method = ?, transaction_reference = ?, notes = ?, updated_at = ?
+      WHERE id = ?
+    `).run(
+      nextAmount,
+      nextMethod,
+      transaction_reference !== undefined ? transaction_reference : payment.transaction_reference,
+      notes !== undefined ? notes : payment.notes,
+      now,
+      pId
+    );
+
+    const paidRow = db.prepare(`
+      SELECT COALESCE(SUM(amount), 0) AS total_paid
+      FROM payment_transactions
+      WHERE order_id = ?
+    `).get(payment.order_id) as { total_paid: number };
+    const order = db.prepare('SELECT final_total FROM orders WHERE id = ?').get(payment.order_id) as { final_total: number } | undefined;
+    if (order) {
+      const totalPaid = Number(paidRow.total_paid) || 0;
+      const outstanding = Math.max(0, Number(order.final_total) - totalPaid);
+      const paymentStatus = outstanding <= 0.01 ? 'paid' : (totalPaid > 0 ? 'partially_paid' : 'unpaid');
+      db.prepare(`
+        UPDATE orders
+        SET amount_paid = ?, outstanding_amount = ?, payment_status = ?, updated_at = ?
+        WHERE id = ?
+      `).run(totalPaid, outstanding, paymentStatus, now, payment.order_id);
+      db.prepare(`
+        UPDATE invoices
+        SET amount_paid = ?, outstanding_balance = ?, payment_status = ?
+        WHERE order_id = ?
+      `).run(totalPaid, outstanding, paymentStatus, payment.order_id);
+    }
+    db.exec('COMMIT');
+  } catch (err: any) {
+    db.exec('ROLLBACK');
+    console.error('[PUT /admin/payments/:id Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to update payment' });
+  }
 
   backupDatabase();
   logAudit(req.user!.id, 'MASTER_EDIT_PAYMENT', 'payment', pId, req.body);
+  syncOrderToCloud(payment.order_id).catch(err => console.warn('[Cloud Sync] Master payment order notice:', err));
+  syncPaymentToCloud(pId).catch(err => console.warn('[Cloud Sync] Master payment notice:', err));
   res.json({ success: true, message: 'Payment updated' });
 });
 
@@ -4501,9 +4686,24 @@ apiRouter.delete('/admin/customers/:id', authenticate, requireRole(['admin']), (
     return res.status(400).json({ error: `Cannot delete customer: ${activeOrders} orders exist for this customer.` });
   }
 
-  db.prepare('DELETE FROM customers WHERE id = ?').run(custId);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const deleted = db.prepare('DELETE FROM customers WHERE id = ?').run(custId);
+    if (Number(deleted.changes) === 0) {
+      db.exec('ROLLBACK');
+      return res.status(404).json({ error: 'Customer not found.' });
+    }
+    enqueueCustomerDeletion(custId);
+    db.exec('COMMIT');
+  } catch (err: any) {
+    db.exec('ROLLBACK');
+    console.error('[DELETE /admin/customers/:id Error]:', err);
+    return res.status(500).json({ error: err.message || 'Failed to delete customer' });
+  }
+
   backupDatabase();
   logAudit(req.user!.id, 'MASTER_DELETE_CUSTOMER', 'customer', custId);
+  syncCustomerDeleteToCloud(custId).catch(err => console.warn('[Cloud Sync] Customer delete notice:', err));
   res.json({ success: true, message: 'Customer deleted' });
 });
 
@@ -4541,7 +4741,6 @@ apiRouter.put('/admin/service-areas/:id', authenticate, requireRole(['admin']), 
 // 8. Database Durability Stats & Manual Backup
 apiRouter.get('/admin/database/stats', authenticate, requireRole(['admin']), (req, res) => {
   try {
-    const dataDir = path.resolve(process.cwd(), 'data');
     const dbFile = path.join(dataDir, 'laundry.db');
     const backupFile = path.join(dataDir, 'laundry_backup.db');
 
@@ -4605,16 +4804,20 @@ apiRouter.get('/sync/status', authenticate, async (req: AuthenticatedRequest, re
 
 apiRouter.post('/sync/cloud-sync', authenticate, async (req: AuthenticatedRequest, res) => {
   try {
-    const [pushed, rehydrated] = await Promise.all([
-      pushAllToFirestore(),
-      rehydrateFromFirestore()
-    ]);
+    const rehydrated = await rehydrateFromFirestore();
+    const pushed = await pushAllToFirestore();
+    const retry = await retryPendingCloudSync(100);
     const status = await getSyncStatus();
-    res.json({
-      success: true,
-      message: 'Cloud Firestore bidirectional sync completed successfully.',
+    const success = status.connected && status.pendingSyncCount === 0;
+    res.status(success ? 200 : 503).json({
+      success,
+      ...(success ? {} : { error: 'Cloud sync is pending; changes remain saved locally and will be retried automatically.' }),
+      message: success
+        ? 'Cloud Firestore bidirectional sync completed successfully.'
+        : 'Some changes remain queued locally and will be retried automatically.',
       pushed,
       rehydrated,
+      retry,
       status
     });
   } catch (err: any) {

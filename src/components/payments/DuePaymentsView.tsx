@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import type { DuePaymentItem } from '../../types/index.ts';
-import { syncPaymentToFirestore } from '../../services/firestoreSync.ts';
 import { 
   IndianRupee, 
   Search, 
@@ -110,19 +109,6 @@ export const DuePaymentsView: React.FC = () => {
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Payment failed');
-
-      // Dual-persistence sync to Firebase Firestore
-      if (data.transactionId) {
-        await syncPaymentToFirestore({
-          id: data.transactionId,
-          order_id: selectedItem.order_id,
-          customer_id: selectedItem.customer_id,
-          amount,
-          payment_method: payMethod,
-          transaction_reference: payRef.trim() || null,
-          collected_by_delivery_boy_id: user?.id || null
-        });
-      }
 
       setSuccess(`✅ Payment of ₹${amount} recorded! New balance: ₹${data.remainingBalance.toFixed(2)}`);
       await fetchDuePayments();

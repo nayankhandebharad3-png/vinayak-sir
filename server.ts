@@ -3,13 +3,21 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
-import { initDatabase, backupDatabase } from './server/db.ts';
+import { initDatabase, backupDatabase, uploadsDir } from './server/db.ts';
 import { initNeonDatabase } from './server/neon.ts';
 import { apiRouter } from './server/routes.ts';
-import { rehydrateFromFirestore, pushAllToFirestore } from './server/firestoreService.ts';
+import {
+  checkLocalFirestoreCredentials,
+  enqueueAllLocalRecordsForSync,
+  enqueueLocalRecordsBeforeCloudRestore,
+  rehydrateFromFirestore,
+  startCloudSyncWorker,
+  stopCloudSyncWorker
+} from './server/firestoreService.ts';
 
 dotenv.config();
 
+const STARTUP_FIRESTORE_REHYDRATION_TIMEOUT_MS = 5_000;
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -20,15 +28,48 @@ async function startServer() {
   // 2. Initialize Neon PostgreSQL (if DATABASE_URL is configured)
   initNeonDatabase().catch((e) => console.warn('[Neon Postgres] Startup check notice:', e.message));
 
-  // 3. Immediately rehydrate all permanent data from Cloud Firestore (orders, customers, payments)
-  console.log('[Startup] Restoring all permanent data from Cloud Firestore...');
-  rehydrateFromFirestore()
-    .then((result) => {
-      console.log(`[Startup] Cloud Firestore rehydration successful:`, result);
-    })
-    .catch((err) => {
-      console.warn(`[Startup] Initial Firestore rehydration notice:`, err.message);
-    });
+  const firestoreCredentialsAvailable = process.env.NODE_ENV === 'production'
+    || await checkLocalFirestoreCredentials();
+  if (firestoreCredentialsAvailable) {
+    // Protect existing local records before the cloud restore can update them.
+    enqueueLocalRecordsBeforeCloudRestore();
+    console.log('[Startup] Restoring all permanent data from Cloud Firestore...');
+    const rehydrationPromise = rehydrateFromFirestore();
+    let rehydrationTimeout: NodeJS.Timeout | undefined;
+    const startupRehydration = await Promise.race([
+      rehydrationPromise.then(
+        result => ({ status: 'complete' as const, result }),
+        error => ({ status: 'failed' as const, error })
+      ),
+      new Promise<{ status: 'timeout' }>(resolve => {
+        rehydrationTimeout = setTimeout(
+          () => resolve({ status: 'timeout' }),
+          STARTUP_FIRESTORE_REHYDRATION_TIMEOUT_MS
+        );
+      })
+    ]);
+    if (rehydrationTimeout) clearTimeout(rehydrationTimeout);
+
+    if (startupRehydration.status === 'complete') {
+      console.log('[Startup] Cloud Firestore rehydration finished:', startupRehydration.result);
+      enqueueAllLocalRecordsForSync();
+    } else if (startupRehydration.status === 'failed') {
+      console.warn('[Startup] Firestore rehydration failed; continuing with local SQLite data:', startupRehydration.error);
+      enqueueAllLocalRecordsForSync();
+    } else {
+      console.warn('[Startup] Firestore rehydration is taking longer than 5 seconds; starting with local SQLite data while restore continues.');
+      rehydrationPromise.then(result => {
+        console.log('[Startup] Background Firestore rehydration finished:', result);
+        enqueueAllLocalRecordsForSync();
+      }).catch(error => {
+        console.warn('[Startup] Background Firestore rehydration failed; local SQLite data remains available:', error);
+      });
+    }
+
+    startCloudSyncWorker();
+  } else {
+    enqueueAllLocalRecordsForSync();
+  }
 
   const app = express();
   const server = http.createServer(app);
@@ -39,7 +80,7 @@ async function startServer() {
   app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
   // Serve persistent photos
-  app.use('/uploads', express.static(path.resolve(__dirname, 'uploads')));
+  app.use('/uploads', express.static(uploadsDir));
 
   // Mount backend API routes
   app.use('/api', apiRouter);
@@ -80,12 +121,14 @@ async function startServer() {
   // Graceful shutdown handling to flush database WAL checkpoint
   process.on('SIGTERM', () => {
     console.log('SIGTERM received. Flushing database checkpoint...');
+    stopCloudSyncWorker();
     backupDatabase();
     process.exit(0);
   });
 
   process.on('SIGINT', () => {
     console.log('SIGINT received. Flushing database checkpoint...');
+    stopCloudSyncWorker();
     backupDatabase();
     process.exit(0);
   });

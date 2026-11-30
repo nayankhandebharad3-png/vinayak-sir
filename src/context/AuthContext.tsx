@@ -33,6 +33,51 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+async function readApiResponse(response: Response, fallbackError: string): Promise<Record<string, unknown>> {
+  const responseBody = await response.text();
+  let payload: unknown;
+
+  try {
+    payload = JSON.parse(responseBody);
+  } catch {
+    const bodyState = responseBody.trim() ? 'invalid JSON' : 'an empty response';
+    throw new Error(`The server returned ${bodyState} (HTTP ${response.status}). ${fallbackError}`);
+  }
+
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(`The server returned an invalid response (HTTP ${response.status}). ${fallbackError}`);
+  }
+
+  const data = payload as Record<string, unknown>;
+  if (!response.ok) {
+    throw new Error(typeof data.error === 'string' && data.error.trim() ? data.error : fallbackError);
+  }
+  return data;
+}
+
+function isAuthUser(value: unknown): value is User {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const user = value as Record<string, unknown>;
+  return typeof user.id === 'string' &&
+    typeof user.name === 'string' &&
+    typeof user.email_or_phone === 'string' &&
+    (user.role === 'admin' || user.role === 'shop' || user.role === 'delivery') &&
+    (user.shop_id === null || typeof user.shop_id === 'string') &&
+    (user.service_area_id === null || typeof user.service_area_id === 'string') &&
+    (user.status === 'active' || user.status === 'inactive' || user.status === 'deleted') &&
+    typeof user.is_online === 'number' &&
+    typeof user.is_busy === 'number' &&
+    (user.last_heartbeat === null || typeof user.last_heartbeat === 'string');
+}
+
+function isSetupStatus(value: Record<string, unknown>): value is Record<string, unknown> & SetupStatus {
+  return typeof value.isSetupComplete === 'boolean' &&
+    typeof value.hasAdmin === 'boolean' &&
+    typeof value.shopCount === 'number' &&
+    typeof value.areaCount === 'number' &&
+    typeof value.categoryCount === 'number';
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(() => localStorage.getItem('friends_laundry_token'));
@@ -97,7 +142,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setIsCheckingSetup(true);
       const res = await fetch('/api/setup/status');
       if (res.ok) {
-        const data = await res.json();
+        const data = await readApiResponse(res, 'Failed to check setup status.');
+        if (!isSetupStatus(data)) {
+          throw new Error('The server returned invalid setup status data.');
+        }
         setSetupStatus(data);
       }
     } catch (err) {
@@ -210,9 +258,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       body: JSON.stringify({ emailOrPhone, password, role })
     });
 
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'Login failed');
+    const data = await readApiResponse(res, 'Login failed.');
+    if (typeof data.token !== 'string' || !isAuthUser(data.user)) {
+      throw new Error('The server returned an incomplete login response. Please try again.');
     }
 
     setToken(data.token);
@@ -243,9 +291,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       body: JSON.stringify(payload)
     });
 
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data.error || 'System initialization failed');
+    const data = await readApiResponse(res, 'System initialization failed.');
+    if (typeof data.token !== 'string' || !isAuthUser(data.user)) {
+      throw new Error('The server returned an incomplete registration response. Please try again.');
     }
 
     setToken(data.token);

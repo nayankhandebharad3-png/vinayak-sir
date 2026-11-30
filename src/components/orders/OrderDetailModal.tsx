@@ -30,7 +30,6 @@ import {
 import { InvoiceModal } from '../invoices/InvoiceModal.tsx';
 import { DuePaymentCollectionModal } from '../payments/DuePaymentCollectionModal.tsx';
 import { PickupProofModal } from './PickupProofModal.tsx';
-import { syncOrderToFirestore } from '../../services/firestoreSync.ts';
 
 interface OrderDetailModalProps {
   orderId: string;
@@ -379,17 +378,6 @@ export const OrderDetailModal: React.FC<OrderDetailModalProps> = ({ orderId, onC
       if (!res.ok) {
         throw new Error(resData.error || 'Failed to save bill');
       }
-
-      // Sync updated order directly to Firestore
-      syncOrderToFirestore({
-        id: orderId,
-        subtotal: resData.subtotal,
-        final_total: resData.finalTotal,
-        outstanding_amount: resData.outstandingAmount,
-        status: resData.status,
-        assigned_delivery_boy_id: resData.autoAssignedDeliveryBoy?.id || resData.deliveryBoyNotification?.boyId || data?.order.assigned_delivery_boy_id || null,
-        delivery_boy_name: resData.autoAssignedDeliveryBoy?.name || resData.deliveryBoyNotification?.boyName || data?.order.delivery_boy_name || null
-      });
 
       if (resData.deliveryBoyNotification) {
         setDispatchedNotif(resData.deliveryBoyNotification);

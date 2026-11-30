@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import type { Customer, Shop, ServiceArea, CustomerLedgerSummary } from '../../types/index.ts';
-import { syncCustomerToFirestore, syncPaymentToFirestore } from '../../services/firestoreSync.ts';
 import { 
   Users, 
   Search, 
@@ -254,15 +253,6 @@ export const CustomerDirectory: React.FC<{ onSelectCustomer?: (customer: Custome
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to add customer');
-
-      await syncCustomerToFirestore({
-        id: data.id,
-        name: name.trim(),
-        mobile: mobile.trim(),
-        pickup_address: pickupAddress.trim(),
-        area: area.trim(),
-        shop_id: shopId
-      });
 
       setSuccessMsg('✅ Customer added successfully!');
       setName('');

@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import type { Order, ClothingCategory } from '../../types/index.ts';
-import { syncOrderToFirestore } from '../../services/firestoreSync.ts';
 import { 
   Receipt, 
   Plus, 
@@ -314,20 +313,6 @@ export const DeliveryRealBillModal: React.FC<DeliveryRealBillModalProps> = ({
         throw new Error(resText || `Server error (${res.status})`);
       }
       if (!res.ok) throw new Error(resData.error || 'Failed to save real bill');
-
-      // Sync updated order directly to Cloud Firestore in background
-      syncOrderToFirestore({
-        id: order.id,
-        order_number: order.order_number,
-        customer_name: order.customer_name,
-        customer_mobile: order.customer_mobile,
-        pickup_address: order.pickup_address,
-        area: order.area,
-        status: resData.status || order.status,
-        final_total: resData.finalTotal,
-        outstanding_amount: resData.outstandingAmount,
-        payment_status: resData.outstandingAmount <= 0.01 ? 'paid' : (order.amount_paid > 0 ? 'partially_paid' : 'unpaid')
-      }).catch(err => console.warn('[Firestore] Sync bill notice:', err));
 
       const updatedOrder: Order = {
         ...order,

@@ -2,7 +2,6 @@ import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import type { ClothingCategory } from '../../types/index.ts';
 import { Tag, Plus, Edit2, Check, X, ShieldAlert, Sparkles, RefreshCw, Trash2, CheckCircle2, AlertCircle } from 'lucide-react';
-import { syncCategoryToFirestore, deleteCategoryFromFirestore } from '../../services/firestoreSync.ts';
 
 export const PriceListManager: React.FC = () => {
   const { token, language, t } = useAuth();
@@ -90,12 +89,6 @@ export const PriceListManager: React.FC = () => {
       });
 
       if (res.ok) {
-        // Direct client sync to Firebase Firestore for guaranteed durability
-        syncCategoryToFirestore({
-          id: cat.id,
-          ...updatedPayload
-        }).catch(err => console.warn('[Firestore] Price update sync notice:', err));
-
         // Optimistically update local state immediately
         setCategories(prev => prev.map(c => c.id === cat.id ? { ...c, ...updatedPayload } : c));
         setEditingId(null);
@@ -128,16 +121,6 @@ export const PriceListManager: React.FC = () => {
         })
       });
       if (res.ok) {
-        syncCategoryToFirestore({
-          id: cat.id,
-          name: cat.name,
-          name_mr: cat.name_mr,
-          default_rate: cat.default_rate,
-          unit: cat.unit,
-          is_active: nextActive,
-          sort_order: cat.sort_order
-        }).catch(console.warn);
-
         setCategories(prev => prev.map(c => c.id === cat.id ? { ...c, is_active: nextActive } : c));
         showToast('success', `${cat.name} is now ${nextActive === 1 ? 'Active' : 'Disabled'}`);
       }
@@ -153,7 +136,6 @@ export const PriceListManager: React.FC = () => {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
-        deleteCategoryFromFirestore(cat.id).catch(console.warn);
         setCategories(prev => prev.filter(c => c.id !== cat.id));
         setDeletingId(null);
         showToast('success', `${cat.name} deleted successfully`);
@@ -196,15 +178,6 @@ export const PriceListManager: React.FC = () => {
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to add item');
-
-      // Sync new category to Firestore
-      if (data.id) {
-        syncCategoryToFirestore({
-          id: data.id,
-          ...payload,
-          is_active: 1
-        }).catch(err => console.warn('[Firestore] New category sync notice:', err));
-      }
 
       setNewName('');
       setNewNameMr('');

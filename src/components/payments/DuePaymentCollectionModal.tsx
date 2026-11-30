@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import type { Order } from '../../types/index.ts';
-import { syncPaymentToFirestore, syncOrderToFirestore } from '../../services/firestoreSync.ts';
 import { 
   AlertTriangle, 
   IndianRupee, 
@@ -151,19 +150,6 @@ export const DuePaymentCollectionModal: React.FC<DuePaymentCollectionModalProps>
         throw new Error(payData.error || 'Payment collection failed.');
       }
 
-      // Sync payment to Firebase Firestore
-      if (payData.transactionId) {
-        await syncPaymentToFirestore({
-          id: payData.transactionId,
-          order_id: order.id,
-          customer_id: order.customer_id,
-          amount: numericAmount,
-          payment_method: method,
-          transaction_reference: reference.trim() || null,
-          collected_by_delivery_boy_id: user?.id || null
-        });
-      }
-
       // 2. Advance order status to 'delivered'
       let finalStatus = order.status;
       if (autoCompleteDelivery) {
@@ -187,21 +173,6 @@ export const DuePaymentCollectionModal: React.FC<DuePaymentCollectionModalProps>
 
       const paidAgainstCurrent = Math.min(numericAmount, currentOrderDue);
       const remainingOrderDue = Math.max(0, currentOrderDue - paidAgainstCurrent);
-
-      // Sync updated order state to Firestore only if this order itself has billing/due changes
-      if (currentOrderDue > 0 || currentOrderTotal > 0) {
-        await syncOrderToFirestore({
-          id: order.id,
-          order_number: order.order_number,
-          customer_name: order.customer_name,
-          customer_mobile: order.customer_mobile,
-          final_total: order.final_total,
-          amount_paid: (order.amount_paid || 0) + paidAgainstCurrent,
-          outstanding_amount: remainingOrderDue,
-          payment_status: remainingOrderDue <= 0.01 ? 'paid' : 'partially_paid',
-          status: finalStatus
-        });
-      }
 
       setSuccessMsg(
         autoCompleteDelivery
@@ -259,19 +230,6 @@ export const DuePaymentCollectionModal: React.FC<DuePaymentCollectionModalProps>
       if (!res.ok) {
         throw new Error(data.error || 'Failed to complete credit delivery.');
       }
-
-      // Sync to Firestore
-      await syncOrderToFirestore({
-        id: order.id,
-        order_number: order.order_number,
-        customer_name: order.customer_name,
-        customer_mobile: order.customer_mobile,
-        final_total: order.final_total,
-        amount_paid: order.amount_paid,
-        outstanding_amount: order.outstanding_amount,
-        payment_status: order.payment_status,
-        status: 'delivered'
-      });
 
       setSuccessMsg(
         expectedDate

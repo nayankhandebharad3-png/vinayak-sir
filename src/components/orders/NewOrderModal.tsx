@@ -15,7 +15,6 @@ import {
   Scale,
   X
 } from 'lucide-react';
-import { syncOrderToFirestore, syncCustomerToFirestore } from '../../services/firestoreSync.ts';
 
 interface NewOrderModalProps {
   onClose: () => void;
@@ -291,16 +290,6 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
         if (!custRes.ok) throw new Error(custData.error || 'Failed to save customer. Please verify phone number and retry.');
         finalCustomerId = custData.id;
 
-        if (finalCustomerId) {
-          syncCustomerToFirestore({
-            id: finalCustomerId,
-            name: customerName.trim(),
-            mobile: customerMobile.trim(),
-            pickup_address: pickupAddress.trim(),
-            area: area.trim(),
-            shop_id: shopId
-          }).catch(err => console.warn('[Firestore] Background customer sync notice:', err));
-        }
       }
 
       // 2. Prepare items payload if delivery mode
@@ -361,23 +350,6 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
         throw new Error(`Order server error (${res.status}). Please check network and retry.`);
       }
       if (!res.ok) throw new Error(data.error || 'Failed to create order. Please try again.');
-
-      // Sync Order to Firestore in background
-      syncOrderToFirestore({
-        id: data.orderId,
-        order_number: data.orderNumber,
-        customer_name: customerName.trim(),
-        customer_mobile: customerMobile.trim(),
-        pickup_address: pickupAddress.trim(),
-        area: area.trim(),
-        status: data.status || (orderType === 'delivery' ? 'ready_for_delivery' : 'pending'),
-        assigned_delivery_boy_id: data.autoAssignedDeliveryBoy?.id || data.deliveryBoyNotification?.boyId || null,
-        delivery_boy_name: data.autoAssignedDeliveryBoy?.name || data.deliveryBoyNotification?.boyName || null,
-        final_total: calculatedFinalBill,
-        amount_paid: 0,
-        outstanding_amount: calculatedFinalBill,
-        payment_status: 'unpaid'
-      }).catch(err => console.warn('[Firestore] Background order sync notice:', err));
 
       onSuccess(data.orderId, data.deliveryBoyNotification || null);
       onClose();

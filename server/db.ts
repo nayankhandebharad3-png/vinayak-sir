@@ -2,15 +2,14 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import 'dotenv/config';
 
-// Ensure data directory exists
-const dataDir = path.resolve(process.cwd(), 'data');
+export const dataDir = path.resolve(process.env.SQLITE_DATA_DIR || path.join(process.cwd(), 'data'));
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
 
-// Ensure uploads directory exists
-const uploadsDir = path.resolve(process.cwd(), 'uploads');
+export const uploadsDir = path.resolve(process.env.UPLOADS_DIR || path.join(process.cwd(), 'uploads'));
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
@@ -18,10 +17,10 @@ if (!fs.existsSync(uploadsDir)) {
 const dbPath = path.join(dataDir, 'laundry.db');
 export const db = new DatabaseSync(dbPath);
 
-// Enable foreign keys, WAL mode, and safe checkpoints for zero data loss
+// FULL synchronous mode ensures committed WAL transactions survive machine restarts.
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA synchronous = NORMAL;');
+db.exec('PRAGMA synchronous = FULL;');
 db.exec('PRAGMA wal_autocheckpoint = 100;');
 
 export function backupDatabase() {
@@ -83,7 +82,8 @@ export function initDatabase() {
       unit TEXT DEFAULT 'piece',
       is_active INTEGER DEFAULT 1,
       sort_order INTEGER DEFAULT 0,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      updated_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS customers (
@@ -182,7 +182,8 @@ export function initDatabase() {
       is_settled_with_shop INTEGER DEFAULT 0,
       settlement_id TEXT,
       notes TEXT,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      updated_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS shop_settlements (
@@ -262,6 +263,22 @@ export function initDatabase() {
       is_read INTEGER DEFAULT 0,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS cloud_sync_queue (
+      id TEXT PRIMARY KEY,
+      entity_type TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT NOT NULL,
+      last_error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (entity_type, entity_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_cloud_sync_queue_due
+      ON cloud_sync_queue (next_attempt_at, created_at);
   `);
 
   runMigrations();
@@ -279,6 +296,7 @@ export function runMigrations() {
 
   // Users table migrations for permanent deletion tracking
   safeAddColumn('users', 'is_deleted', 'INTEGER DEFAULT 0');
+  safeAddColumn('clothing_categories', 'updated_at', 'TEXT');
 
   // Shops table migrations for per-branch Payment QR Scanner persistence
   safeAddColumn('shops', 'payment_qr', 'TEXT');
@@ -320,6 +338,7 @@ export function runMigrations() {
   safeAddColumn('payment_transactions', 'recorded_by_user_id', 'TEXT');
   safeAddColumn('payment_transactions', 'recorded_by_name', 'TEXT');
   safeAddColumn('payment_transactions', 'is_credit_settlement', 'INTEGER DEFAULT 0');
+  safeAddColumn('payment_transactions', 'updated_at', 'TEXT');
 }
 
 export function ensureDefaultShopsAndAreas() {
@@ -420,9 +439,9 @@ export function ensureDefaultShopsAndAreas() {
 
     for (const cat of defaultCategories) {
       db.prepare(`
-        INSERT INTO clothing_categories (id, name, name_mr, default_rate, unit, is_active, sort_order, created_at)
-        VALUES (?, ?, ?, ?, ?, 1, ?, ?)
-      `).run(crypto.randomUUID(), cat.name, cat.name_mr, cat.rate, cat.unit || 'piece', cat.sort, now);
+        INSERT INTO clothing_categories (id, name, name_mr, default_rate, unit, is_active, sort_order, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+      `).run(crypto.randomUUID(), cat.name, cat.name_mr, cat.rate, cat.unit || 'piece', cat.sort, now, null);
     }
   }
 

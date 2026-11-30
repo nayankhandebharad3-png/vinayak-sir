@@ -31,7 +31,6 @@ import { DuePaymentCollectionModal } from '../payments/DuePaymentCollectionModal
 import { QuickOrderModal } from '../orders/QuickOrderModal.tsx';
 import { PickupProofModal } from '../orders/PickupProofModal.tsx';
 import { DeliveryRealBillModal } from './DeliveryRealBillModal.tsx';
-import { syncOrderToFirestore } from '../../services/firestoreSync.ts';
 
 export const DeliveryBoyPortal: React.FC = () => {
   const { user, token, toggleAvailability } = useAuth();
@@ -267,18 +266,6 @@ export const DeliveryBoyPortal: React.FC = () => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to save pickup details');
 
-      // Sync directly to Firestore
-      syncOrderToFirestore({
-        id: selectedOrder.id,
-        status: 'picked_up',
-        iron_count: ironCount,
-        dryclean_count: drycleanCount,
-        wash_count: washCount,
-        total_pieces: totalPieces,
-        pickup_proof_notes: pickupProofNotes.trim() || undefined,
-        pickup_photos: [pickupPhoto]
-      });
-
       const completedOrder: Order = {
         ...selectedOrder,
         status: 'picked_up',
@@ -332,7 +319,6 @@ export const DeliveryBoyPortal: React.FC = () => {
       }
       await fetchOrders();
       await fetchDuePayments();
-      syncOrderToFirestore({ id: orderId, status: status as any });
       if (selectedOrder?.id === orderId) {
         setSelectedOrder(prev => prev ? { ...prev, status: status as any } : null);
       }

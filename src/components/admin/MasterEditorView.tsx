@@ -31,7 +31,6 @@ import {
   QrCode,
   Upload
 } from 'lucide-react';
-import { syncOrderToFirestore, syncCustomerToFirestore } from '../../services/firestoreSync.ts';
 import { resizeQrImageToDataUrl } from '../shops/ShopScannerModal.tsx';
 
 interface OrderItem {
@@ -240,7 +239,6 @@ export const MasterEditorView: React.FC = () => {
         body: JSON.stringify(editingOrder)
       });
       if (res.ok) {
-        await syncOrderToFirestore(editingOrder as any);
         showNotification('success', `Order ${editingOrder.order_number} updated successfully!`);
         setEditingOrder(null);
         fetchMasterData();
@@ -297,13 +295,37 @@ export const MasterEditorView: React.FC = () => {
         body: JSON.stringify(editingCustomer)
       });
       if (res.ok) {
-        await syncCustomerToFirestore(editingCustomer);
         showNotification('success', `Customer ${editingCustomer.name} updated!`);
         setEditingCustomer(null);
         fetchMasterData();
       } else {
         const err = await res.json();
         showNotification('error', err.error || 'Failed to update customer');
+      }
+    } catch (e: any) {
+      showNotification('error', e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteCustomer = async (customer: MasterCustomer) => {
+    if (!confirm(`Delete ${customer.name}? Customers with order history cannot be deleted, and their order records will remain untouched.`)) {
+      return;
+    }
+
+    try {
+      setSaving(true);
+      const res = await fetch(`/api/admin/customers/${customer.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        showNotification('success', `Customer ${customer.name} deleted.`);
+        await fetchMasterData();
+      } else {
+        const err = await res.json();
+        showNotification('error', err.error || 'Failed to delete customer');
       }
     } catch (e: any) {
       showNotification('error', e.message);
@@ -660,7 +682,7 @@ export const MasterEditorView: React.FC = () => {
           <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
             <div className="p-4 border-b border-slate-100 flex items-center justify-between">
               <h2 className="text-sm font-bold text-slate-900">Registered Customers Directory ({customers.length})</h2>
-              <span className="text-xs text-slate-500">Edit address, phone numbers and notes.</span>
+              <span className="text-xs text-slate-500">Edit customer details or delete customers without order history.</span>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left border-collapse text-xs">
@@ -687,14 +709,25 @@ export const MasterEditorView: React.FC = () => {
                       </td>
                       <td className="py-3 px-4 text-slate-400 italic text-[11px]">{c.notes || '—'}</td>
                       <td className="py-3 px-4 text-center">
-                        <button
-                          type="button"
-                          onClick={() => setEditingCustomer({ ...c })}
-                          className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg font-bold inline-flex items-center gap-1"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setEditingCustomer({ ...c })}
+                            className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg font-bold inline-flex items-center gap-1"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleDeleteCustomer(c)}
+                            className="px-2.5 py-1 bg-red-50 hover:bg-red-100 text-red-700 rounded-lg font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}

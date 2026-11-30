@@ -17,7 +17,6 @@ import {
   RefreshCw,
   Eye
 } from 'lucide-react';
-import { syncOrderToFirestore, syncCustomerToFirestore } from '../../services/firestoreSync.ts';
 
 interface QuickOrderModalProps {
   initialType?: 'pickup' | 'delivery';
@@ -315,41 +314,6 @@ export const QuickOrderModal: React.FC<QuickOrderModalProps> = ({
         throw new Error(`Quick order server error (${res.status}). Please check network and retry.`);
       }
       if (!res.ok) throw new Error(data.error || 'Failed to create quick order. Please try again.');
-
-      // Sync directly to Firebase Firestore
-      syncOrderToFirestore({
-        id: data.orderId,
-        order_number: data.orderNumber,
-        customer_name: customerName.trim(),
-        customer_mobile: customerMobile.trim(),
-        pickup_address: customerAddress.trim(),
-        delivery_address: customerAddress.trim(),
-        area: customerArea.trim(),
-        status: data.status || 'pending',
-        order_type: orderType,
-        assigned_delivery_boy_id: data.autoAssignedDeliveryBoy?.id || data.deliveryBoyNotification?.boyId || null,
-        delivery_boy_name: data.autoAssignedDeliveryBoy?.name || data.deliveryBoyNotification?.boyName || null,
-        final_total: data.finalTotal,
-        outstanding_amount: data.outstandingAmount,
-        pickup_weight_kg: weightKg,
-        pickup_weight_grams: weightGrams,
-        pickup_weight_total_grams: totalGrams,
-        pickup_weight_rate: weightRate,
-        pickup_photos: data.photos
-      });
-
-      if (!selectedCustomer) {
-        syncCustomerToFirestore({
-          id: data.customerId || data.orderId,
-          name: customerName.trim(),
-          mobile: customerMobile.trim(),
-          pickup_address: customerAddress.trim(),
-          delivery_address: customerAddress.trim(),
-          area: customerArea.trim(),
-          building_name: buildingName.trim() || null,
-          flat_number: flatNumber.trim() || null
-        });
-      }
 
       setSuccessInfo({
         orderNumber: data.orderNumber,

@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { Upload, Image as ImageIcon, Check, X, Sparkles, Trash2, Camera } from 'lucide-react';
-import { syncSettingsToFirestore } from '../../services/firestoreSync.ts';
 
 interface LogoManagerModalProps {
   currentLogo: string;
@@ -110,11 +109,6 @@ export const LogoManagerModal: React.FC<LogoManagerModalProps> = ({ currentLogo,
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update logo');
 
-      // Sync to Firebase Firestore so logo persists permanently across cloud & restarts
-      syncSettingsToFirestore('laundry_logo', logoPreview).catch(err => 
-        console.warn('[Firestore] Background logo sync notice:', err)
-      );
-
       setStatusMsg({ type: 'success', text: language === 'mr' ? 'लोगो यशस्वीरित्या सेव्ह झाला!' : 'Logo saved and persisted successfully!' });
       onLogoUpdated(logoPreview);
       setTimeout(() => {
@@ -140,7 +134,6 @@ export const LogoManagerModal: React.FC<LogoManagerModalProps> = ({ currentLogo,
       });
       if (res.ok) {
         setLogoPreview('');
-        syncSettingsToFirestore('laundry_logo', '').catch(console.warn);
         onLogoUpdated('');
         setStatusMsg({ type: 'success', text: 'Logo removed' });
         setTimeout(() => onClose(), 600);

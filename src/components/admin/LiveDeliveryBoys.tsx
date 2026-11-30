@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import type { User, ServiceArea } from '../../types/index.ts';
-import { syncDeliveryBoyToFirestore, deleteDeliveryBoyFromFirestore } from '../../services/firestoreSync.ts';
 import { 
   Truck, 
   UserPlus, 
@@ -135,22 +134,6 @@ export const LiveDeliveryBoys: React.FC = () => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to create account');
 
-      // Dual-persistence sync to Firebase Firestore
-      const targetArea = areas.find(a => a.id === resolvedAreaId);
-      await syncDeliveryBoyToFirestore({
-        id: data.id,
-        name: name.trim(),
-        email_or_phone: phoneOrEmail.trim(),
-        role: 'delivery',
-        shop_id: shopId,
-        shop_name: selectedShop?.name || data.shop_name || null,
-        service_area_id: resolvedAreaId,
-        area_name: targetArea?.name || data.area_name || null,
-        status: 'active',
-        is_online: 0,
-        is_busy: 0
-      });
-
       const createdName = name.trim();
       setName('');
       setPhoneOrEmail('');
@@ -214,20 +197,6 @@ export const LiveDeliveryBoys: React.FC = () => {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to update account');
 
-      // Sync updated boy to Firestore
-      const targetArea = areas.find(a => a.id === resolvedAreaId);
-      await syncDeliveryBoyToFirestore({
-        id: editingBoy.id,
-        name: editName.trim(),
-        email_or_phone: editingBoy.email_or_phone,
-        role: 'delivery',
-        shop_id: editShopId || null,
-        shop_name: selectedShop?.name || null,
-        service_area_id: resolvedAreaId,
-        area_name: targetArea?.name || null,
-        status: editStatus
-      });
-
       setEditingBoy(null);
       setSuccessMsg(`Delivery boy "${editName.trim()}" updated and saved.`);
       setTimeout(() => setSuccessMsg(null), 5000);
@@ -260,7 +229,6 @@ export const LiveDeliveryBoys: React.FC = () => {
         setDeleteError(data.error || 'Failed to remove delivery personnel');
         return;
       }
-      await deleteDeliveryBoyFromFirestore(targetId);
       setSuccessMsg(data.message || `Delivery boy "${targetName}" permanently removed.`);
       setTimeout(() => setSuccessMsg(null), 6000);
       setBoyToDelete(null);
